@@ -290,7 +290,7 @@ describe('Vercel deadline policy', () => {
         expect(err.isGatewayTimeout).toBeUndefined();
     });
 
-    it('sets a client timeout of at most 10s, capped by the remaining request budget', async () => {
+    it.each([30, 60])('caps the client timeout by the remaining budget for a %ds function', async maxDuration => {
         const timeouts: Array<number | undefined> = [];
         mock.onPost('https://api.github.com/graphql').reply(config => {
             timeouts.push(config.timeout);
@@ -298,9 +298,9 @@ describe('Vercel deadline policy', () => {
         });
         await runWithRequestClock(async () => {
             await request({}, {query: '{x}'});
-            offsetMs += 20000; // 20s into the request: 6s of budget left
+            offsetMs += (maxDuration - 10) * 1000;
             await request({}, {query: '{x}'});
-        });
+        }, maxDuration);
         expect(timeouts[0]).toBe(10000);
         expect(timeouts[1]).toBeLessThanOrEqual(6000);
         expect(timeouts[1]).toBeGreaterThan(5000);

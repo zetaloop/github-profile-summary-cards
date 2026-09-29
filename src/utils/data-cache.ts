@@ -71,17 +71,18 @@ const cacheStatsStorage = new AsyncLocalStorage<CacheStats>();
 // rotation re-running the whole render DOUBLED them — past Vercel's 30s kill
 // (observed as FUNCTION_INVOCATION_TIMEOUT loops on sindresorhus-class
 // accounts; a killed function caches nothing and never converges).
-const requestStartStorage = new AsyncLocalStorage<number>();
+const requestClock = new AsyncLocalStorage<{startedAt: number; maxDuration?: number}>();
 
 /**
  * Runs `fn` under a request-scoped clock. handleCard opens this OUTSIDE the
  * token-rotation loop so retries share the same deadline.
  *
  * @param {Function} fn - The whole request work, rotation included.
+ * @param {number} maxDuration - Function duration in seconds.
  * @return {Promise} Whatever `fn` resolves to.
  */
-export function runWithRequestClock<T>(fn: () => Promise<T>): Promise<T> {
-    return requestStartStorage.run(Date.now(), fn);
+export function runWithRequestClock<T>(fn: () => Promise<T>, maxDuration?: number): Promise<T> {
+    return requestClock.run({startedAt: Date.now(), maxDuration}, fn);
 }
 
 /**
@@ -91,7 +92,11 @@ export function runWithRequestClock<T>(fn: () => Promise<T>): Promise<T> {
  * @return {number|undefined} Epoch ms of the request start.
  */
 export function requestStartedAt(): number | undefined {
-    return requestStartStorage.getStore();
+    return requestClock.getStore()?.startedAt;
+}
+
+export function requestMaxDuration(): number {
+    return requestClock.getStore()?.maxDuration ?? 30;
 }
 
 /**
@@ -336,18 +341,29 @@ const inflight = new Map<string, Promise<unknown>>();
  *     back-compat) or {freshSeconds, retentionSeconds}.
  * @return {Promise} The fresh or cached data.
  */
-export async function withDataCache<T>(
+export function withDataCache<T>(
     key: string,
     fetcher: () => Promise<T>,
     options?: number | DataCacheOptions
 ): Promise<T> {
+    return coalesce(key, () => withDataCacheUncoalesced(key, fetcher, options));
+}
+
+/**
+ * Shares a running fetch between concurrent callers.
+ *
+ * @param {string} key - The data being fetched.
+ * @param {Function} fetcher - Fetches the data.
+ * @return {Promise<T>} The shared result.
+ */
+export async function coalesce<T>(key: string, fetcher: () => Promise<T>): Promise<T> {
     const existing = inflight.get(key);
     if (existing) {
         // Followers get data without doing any work — report it as a hit.
         recordCacheOutcome('fresh');
         return existing as Promise<T>;
     }
-    const promise = withDataCacheUncoalesced(key, fetcher, options);
+    const promise = fetcher();
     inflight.set(key, promise);
     try {
         return await promise;

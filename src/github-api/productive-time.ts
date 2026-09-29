@@ -1,5 +1,6 @@
-import request, {assertNoGraphQLErrors, isTooExpensive} from '../utils/request';
-import {withDataCache} from '../utils/data-cache';
+import {getCache} from '@vercel/functions';
+import request, {assertNoGraphQLErrors} from '../utils/request';
+import {coalesce} from '../utils/data-cache';
 
 export class ProfuctiveTime {
     productiveDate: Date[] = [];
@@ -9,172 +10,245 @@ export class ProfuctiveTime {
     }
 }
 
-const userIdFetcher = (token: string, variables: any) => {
-    return request(
-        {
-            Authorization: `bearer ${token}`
-        },
-        {
-            query: `
-      query getUserId($login: String!) {
-        user(login: $login) {
-            id
-        }
-      }
-     `,
-            variables
-        }
-    );
-};
+interface PageInfo {
+    hasNextPage: boolean;
+    endCursor: string | null;
+}
 
-// We use the authored datetime to calculate productive time: committedDate is
-// rewritten by squash/rebase merges (it becomes the merge-click time), while
-// authoredDate keeps the moment the code was actually written.
-//
-// The contributionsCollection window is pinned to the same since/until range
-// as the history sampling. Two reasons: the repo list should be "repos with
-// commits in the sampled window" (the default trailing-year window listed
-// repos with no commits in the window at all), and the trailing-year
-// collection is what GitHub's cost estimator rejects for very active accounts
-// ("Resource limits for this query exceeded") — the short window passes.
-const fetcher = (token: string, variables: any) => {
-    return request(
-        {
-            Authorization: `bearer ${token}`
-        },
-        {
-            query: `
-      query ProductiveTime($login: String!,$userId: ID!,$until: GitTimestamp!,$since: GitTimestamp!,$from: DateTime!,$to: DateTime!,$maxRepos: Int!,$perRepo: Int!) {
-        user(login: $login) {
-          contributionsCollection(from: $from, to: $to){
-            commitContributionsByRepository(maxRepositories: $maxRepos) {
-              repository {
-                defaultBranchRef {
-                  target {
-                    ... on Commit {
-                      history(first: $perRepo,since: $since,until: $until,author:{id:$userId}) {
-                        edges {
-                          node {
-                            message
-                            author{
-                              email
-                            }
-                            authoredDate
-                          }
-                        }
-                      }
+interface UserRepositories {
+    id: string;
+    createdAt: string;
+    repositories: {nodes: {id: string}[]; pageInfo: PageInfo};
+}
+
+interface RepositoryHistory {
+    head: string | null;
+    commits: [string, string][];
+}
+
+interface Snapshot {
+    userId: string;
+    createdAt: string;
+    repositories: Record<string, RepositoryHistory>;
+}
+
+interface ContributionWindow {
+    totalRepositoriesWithContributedCommits: number;
+    commitContributionsByRepository: {repository: {id: string}}[];
+}
+
+async function query<T>(token: string, document: string, variables: Record<string, unknown> = {}): Promise<T> {
+    const res = await request({Authorization: `bearer ${token}`}, {query: document, variables});
+    assertNoGraphQLErrors(res, 'GetProductiveTime failed');
+    return res.data.data as T;
+}
+
+async function getRepositories(username: string, token: string) {
+    const ids: string[] = [];
+    let cursor: string | null = null;
+    while (true) {
+        const data: {user: UserRepositories} = await query(
+            token,
+            `query ProductiveTimeRepositories($login: String!, $after: String) {
+                user(login: $login) {
+                    id
+                    createdAt
+                    repositories(first: 100, after: $after, ownerAffiliations: OWNER) {
+                        nodes { id }
+                        pageInfo { hasNextPage endCursor }
                     }
-                  }
                 }
-                name
-                nameWithOwner
-              }
+            }`,
+            {login: username, after: cursor}
+        );
+        const repos = data.user.repositories;
+        ids.push(...repos.nodes.map(repo => repo.id));
+        if (!repos.pageInfo.hasNextPage) {
+            return {userId: data.user.id, createdAt: data.user.createdAt, ids};
+        }
+        cursor = repos.pageInfo.endCursor;
+    }
+}
+
+async function getContributedRepositories(username: string, createdAt: string, token: string): Promise<string[]> {
+    const ids = new Set<string>();
+    let windows: {from: number; to: number}[] = [];
+    for (let year = new Date(createdAt).getUTCFullYear(); year <= new Date().getUTCFullYear(); year++) {
+        windows.push({from: Date.UTC(year, 0, 1), to: Date.UTC(year + 1, 0, 1) - 1});
+    }
+    while (windows.length) {
+        const fields = windows.map(
+            ({from, to}, i) => `w${i}: contributionsCollection(
+                from: "${new Date(from).toISOString()}", to: "${new Date(to).toISOString()}"
+            ) {
+                totalRepositoriesWithContributedCommits
+                commitContributionsByRepository(maxRepositories: 100) { repository { id } }
+            }`
+        );
+        const data = await query<{user: Record<string, ContributionWindow>}>(
+            token,
+            `query ProductiveTimeContributions($login: String!) { user(login: $login) { ${fields.join('\n')} } }`,
+            {login: username}
+        );
+        const remaining: typeof windows = [];
+        windows.forEach((window, i) => {
+            const result = data.user[`w${i}`];
+            for (const contribution of result.commitContributionsByRepository) {
+                ids.add(contribution.repository.id);
             }
-          }
-        }
-      }
-     `,
-            variables
-        }
+            // This connection has no cursor; smaller date windows expose the remaining repositories.
+            if (result.commitContributionsByRepository.length < result.totalRepositoriesWithContributedCommits) {
+                const middle = Math.floor((window.from + window.to) / 2);
+                if (middle === window.from) throw Error('GitHub returned an incomplete contribution repository list');
+                remaining.push({from: window.from, to: middle}, {from: middle + 1, to: window.to});
+            }
+        });
+        windows = remaining;
+    }
+    return [...ids];
+}
+
+interface RepositoryHead {
+    id: string;
+    nameWithOwner: string;
+    object: {oid: string} | null;
+}
+
+async function getHeads(ids: string[], token: string) {
+    const heads = new Map<string, RepositoryHead>();
+    const batches: string[][] = [];
+    for (let i = 0; i < ids.length; i += 100) batches.push(ids.slice(i, i + 100));
+    await Promise.all(
+        batches.map(async batch => {
+            const res = await request(
+                {Authorization: `bearer ${token}`},
+                {
+                    query: `query ProductiveTimeHeads($ids: [ID!]!) {
+                        nodes(ids: $ids) { ... on Repository { id nameWithOwner object(expression: "HEAD") { oid } } }
+                    }`,
+                    variables: {ids: batch}
+                }
+            );
+            // A cached repository can have been deleted or become inaccessible.
+            const errors = res.data.errors?.filter((error: {type?: string}) => error.type !== 'NOT_FOUND');
+            assertNoGraphQLErrors({data: {errors}}, 'GetProductiveTime failed');
+            for (const repo of res.data.data.nodes as (RepositoryHead | null)[]) {
+                if (repo) heads.set(repo.id, repo);
+            }
+        })
     );
-};
+    return heads;
+}
 
-// Query shape: 50 repos x 50 commits each is the full sample. For very active
-// accounts GitHub can't aggregate that inside its ~10s window and answers 502
-// (or the client timeout fires) — production 2026-12-20 showed exactly that on
-// this card, and unlike the other contribution cards it had no narrower
-// fallback, so the render could only fail. The narrow shape samples fewer repos
-// and commits; the hour histogram stays representative while the query cost
-// drops ~6x.
-export const PRODUCTIVE_TIME_FULL_SHAPE = {maxRepos: 50, perRepo: 50};
-export const PRODUCTIVE_TIME_NARROW_SHAPE = {maxRepos: 20, perRepo: 20};
+async function getHistories(
+    heads: [string, string][],
+    userId: string,
+    token: string
+): Promise<Record<string, RepositoryHistory>> {
+    const repositories: Record<string, RepositoryHistory> = {};
+    let pending = heads.map(([id, head]) => ({id, head, cursor: null as string | null}));
+    heads.forEach(([id, head]) => {
+        repositories[id] = {head, commits: []};
+    });
+    while (pending.length) {
+        const nextPages: typeof pending = [];
+        for (let i = 0; i < pending.length; i += 30) {
+            const batches = [];
+            for (let j = i; j < Math.min(i + 30, pending.length); j += 10) {
+                batches.push(pending.slice(j, j + 10));
+            }
+            const results = await Promise.all(
+                batches.map(async batch => {
+                    // Pin every page to the observed commit, even if the branch advances during the request.
+                    const fields = batch.map(
+                        ({id, head, cursor}, index) => `r${index}: node(id: ${JSON.stringify(id)}) {
+                            ... on Repository {
+                                object(oid: ${JSON.stringify(head)}) {
+                                    ... on Commit {
+                                        history(first: 100, after: ${JSON.stringify(cursor)}, author: {id: $userId}) {
+                                            nodes { oid authoredDate }
+                                            pageInfo { hasNextPage endCursor }
+                                        }
+                                    }
+                                }
+                            }
+                        }`
+                    );
+                    const data = await query<
+                        Record<
+                            string,
+                            {object: {history: {nodes: {oid: string; authoredDate: string}[]; pageInfo: PageInfo}}}
+                        >
+                    >(token, `query ProductiveTimeHistory($userId: ID!) { ${fields.join('\n')} }`, {userId});
+                    return batch.filter((repo, index) => {
+                        const history = data[`r${index}`].object.history;
+                        for (const commit of history.nodes) {
+                            repositories[repo.id].commits.push([commit.oid, commit.authoredDate]);
+                        }
+                        repo.cursor = history.pageInfo.endCursor;
+                        return history.pageInfo.hasNextPage;
+                    });
+                })
+            );
+            nextPages.push(...results.flat());
+        }
+        pending = nextPages;
+    }
+    return repositories;
+}
 
-// get productive time
+// Repository heads determine freshness; cached commit records survive date and theme changes.
 export async function getProductiveTime(
     username: string,
-    until: string,
-    since: string,
     token: string,
-    excludeRepos: Array<string> = []
+    excludeRepos: string[] = []
 ): Promise<ProfuctiveTime> {
-    // The key deliberately excludes the since/until window: it shifts at every
-    // UTC midnight, and a date-bearing key made yesterday's stale copy
-    // unreachable — the rate-limit stale rescue every other card relies on
-    // never fired for productive-time. The window is always "trailing year to
-    // today", so a stable key serves data at most one day off — invisible on a
-    // year-long hour histogram. Freshness is governed by freshSeconds as usual.
-    // excludeRepos stays out of the key too: dates are cached grouped per
-    // repository and the filter runs after the cache, so one shared entry
-    // serves every exclude_repos combination.
-    // v5: grouped-by-repo payload (v4 was a flat date array, v3 had the window).
-    const repoGroups = await withDataCache(`v5:pt:${username.toLowerCase()}`, async () => {
-        const userIdResponse = await userIdFetcher(token, {
-            login: username
-        });
-
-        // assertNoGraphQLErrors flags rate-limit errors (isRateLimit), which
-        // handleCard's token rotation keys on. A plain `throw Error(message)`
-        // here made the first rate-limited token fatal: productive-time showed
-        // the error card while every other card rotated to a healthy token.
-        assertNoGraphQLErrors(userIdResponse, 'GetProductiveTime failed');
-
-        const userId = userIdResponse.data.data.user.id;
-        const variables = {
-            login: username,
-            userId: userId,
-            until: until,
-            since: since,
-            from: since,
-            to: until
-        };
-        let res: any;
-        try {
-            res = await fetcher(token, {...variables, ...PRODUCTIVE_TIME_FULL_SHAPE});
-            assertNoGraphQLErrors(res, 'GetProductiveTime failed');
-        } catch (err) {
-            if (!isTooExpensive(err)) throw err;
-            // Too heavy for GitHub (resource limit, 502/504 or client
-            // timeout): retry once with the narrow sample.
-            res = await fetcher(token, {...variables, ...PRODUCTIVE_TIME_NARROW_SHAPE});
-            assertNoGraphQLErrors(res, 'GetProductiveTime (narrow) failed');
-        }
-
-        const groups: Array<{name: string; nameWithOwner: string; dates: Date[]}> = [];
-        res.data.data.user.contributionsCollection.commitContributionsByRepository.forEach(
-            (node: {
-                repository: {
-                    defaultBranchRef: {target: {history: {edges: any[]}}} | null;
-                    name: string;
-                    nameWithOwner: string;
-                };
-            }) => {
-                if (node.repository.defaultBranchRef != null) {
-                    const dates: Date[] = [];
-                    node.repository.defaultBranchRef.target.history.edges.forEach(edge => {
-                        dates.push(edge.node.authoredDate);
-                    });
-                    groups.push({
-                        name: node.repository.name,
-                        nameWithOwner: node.repository.nameWithOwner,
-                        dates: dates
-                    });
-                }
-            }
+    const key = username.toLowerCase();
+    const {repositories, heads} = await coalesce(`productive-time:${key}`, async () => {
+        const cache = getCache({namespace: 'github-profile-summary-cards:productive-time'});
+        const previous = (await cache.get(key)) as Snapshot | null;
+        const ownedPromise = getRepositories(username, token);
+        const contributedPromise = (previous ? Promise.resolve(previous) : ownedPromise).then(({createdAt}) =>
+            getContributedRepositories(username, createdAt, token)
         );
-        return groups;
+        const [owned, contributed, heads] = await Promise.all([
+            ownedPromise,
+            contributedPromise,
+            getHeads(Object.keys(previous?.repositories ?? {}), token)
+        ]);
+        const ids = new Set([...owned.ids, ...contributed]);
+        const missing = [...ids].filter(id => !(id in (previous?.repositories ?? {})));
+        for (const [id, head] of await getHeads(missing, token)) heads.set(id, head);
+
+        const repositories: Record<string, RepositoryHistory> = {};
+        const changed: [string, string][] = [];
+        for (const id of ids) {
+            const repo = heads.get(id);
+            if (!repo) continue;
+            const head = repo.object?.oid ?? null;
+            const cached = previous && previous.userId === owned.userId ? previous.repositories[id] : undefined;
+            if (cached?.head === head) {
+                repositories[id] = cached;
+            } else if (head === null) {
+                repositories[id] = {head, commits: []};
+            } else {
+                changed.push([id, head]);
+            }
+        }
+        Object.assign(repositories, await getHistories(changed, owned.userId, token));
+        await cache.set(key, {userId: owned.userId, createdAt: owned.createdAt, repositories});
+        console.log(`productive-time: refreshed ${changed.length} of ${ids.size} repository histories`);
+
+        return {repositories, heads};
     });
 
+    const commits = new Map<string, string>();
+    for (const [id, repo] of Object.entries(repositories)) {
+        const name = heads.get(id)!.nameWithOwner.toLowerCase();
+        if (excludeRepos.includes(name) || excludeRepos.includes(name.split('/')[1])) continue;
+        for (const [oid, date] of repo.commits) commits.set(oid, date);
+    }
     const productiveTime = new ProfuctiveTime();
-    repoGroups.forEach(group => {
-        // Same matching rules as the language cards: case-insensitive on the
-        // bare repo name or the owner/repo form.
-        if (
-            excludeRepos.includes((group.name ?? '').toLowerCase()) ||
-            excludeRepos.includes((group.nameWithOwner ?? '').toLowerCase())
-        ) {
-            return;
-        }
-        group.dates.forEach(date => productiveTime.addProductiveDate(date));
-    });
+    commits.forEach(date => productiveTime.addProductiveDate(new Date(date)));
     return productiveTime;
 }

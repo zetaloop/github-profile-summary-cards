@@ -91,7 +91,8 @@ export async function handleCard(
     res: VercelResponse,
     eventName: string,
     render: CardRenderer,
-    extraAnalytics: Record<string, unknown> = {}
+    extraAnalytics: Record<string, unknown> = {},
+    maxDuration?: number
 ): Promise<void> {
     const {username, theme: rawTheme = 'default'} = req.query;
     if (typeof rawTheme !== 'string') {
@@ -169,7 +170,7 @@ export async function handleCard(
                     }
                 }
             }
-        });
+        }, maxDuration);
     } catch (err: any) {
         // Log the real error for debugging; show only a generic message to clients.
         // Log only a redacted summary — never the raw error object, which for axios

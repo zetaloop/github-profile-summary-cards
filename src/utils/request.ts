@@ -2,7 +2,7 @@ import * as core from '@actions/core';
 import rax from 'retry-axios';
 import type {RetryConfig} from 'retry-axios';
 import axios, {AxiosPromise} from 'axios';
-import {requestStartedAt} from './data-cache';
+import {requestMaxDuration, requestStartedAt} from './data-cache';
 
 rax.attach();
 
@@ -132,8 +132,8 @@ export default async function request(header: any, data: any): Promise<any> {
 //   stale rescue / error card answer inside the limit instead of a 30s kill.
 // Off Vercel (Action / CLI, no duration limit) the old retry policy stays.
 export const VERCEL_ATTEMPT_TIMEOUT_MS = 10 * 1000;
-// Leave room under maxDuration (30s) for rendering, the KV write and the response.
-export const VERCEL_REQUEST_HARD_STOP_MS = 26 * 1000;
+// Leave room under maxDuration for rendering, the cache write and the response.
+const RESPONSE_RESERVE_MS = 4 * 1000;
 // Below this much remaining budget a new attempt can't realistically finish.
 const MIN_ATTEMPT_MS = 2 * 1000;
 // A failure faster than this is treated as a transient blip worth one retry.
@@ -158,7 +158,8 @@ function deadlineExceeded(): GraphQLError {
 
 async function sendWithinDeadline(send: (timeoutMs: number) => Promise<any>): Promise<any> {
     const startedAt = requestStartedAt() ?? Date.now();
-    const remaining = (): number => VERCEL_REQUEST_HARD_STOP_MS - (Date.now() - startedAt);
+    const deadline = startedAt + requestMaxDuration() * 1000 - RESPONSE_RESERVE_MS;
+    const remaining = (): number => deadline - Date.now();
     for (let attempt = 1; ; attempt++) {
         if (remaining() < MIN_ATTEMPT_MS) {
             throw deadlineExceeded();

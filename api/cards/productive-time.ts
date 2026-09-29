@@ -70,11 +70,7 @@ export default (req: VercelRequest, res: VercelResponse) => {
                 excludeRepos
             );
         },
-        // Analytics only. The SVG response is cached by the CDN against the full
-        // request URL, so different timeZone/exclude_repos values are already
-        // distinct entries. The Redis data key stays per-user because the cached
-        // payload is zone-independent and grouped per repo (both the time-zone
-        // conversion and the exclude filter run after the cache boundary).
-        {utcOffset: String(utcOffset), timeZone: timeZone ?? null, exclude_repos_used: String(excludeRepos.length > 0)}
+        {utcOffset: String(utcOffset), timeZone: timeZone ?? null, exclude_repos_used: String(excludeRepos.length > 0)},
+        60
     );
 };
